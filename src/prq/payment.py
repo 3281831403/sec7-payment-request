@@ -41,7 +41,7 @@ def _norm_origin(value):
     if "@" in authority:
         raise ValueError("invalid origin")
     host, colon, port = authority.partition(":")
-    host = host.strip(".").lower()
+    host = host.rstrip(".").lower()
     if not _valid_host(host):
         raise ValueError("invalid origin")
     if not colon:
@@ -51,7 +51,20 @@ def _norm_origin(value):
     number = int(port)
     if not 0 < number < 65536:
         raise ValueError("invalid origin")
+    if number == 443:
+        return "https://" + host
     return "https://" + host + ":" + str(number)
+
+
+def _total_row(currency, units):
+    if not isinstance(currency, str) or currency not in CURRENCIES:
+        raise ValueError("invalid total")
+    if not isinstance(units, str) or not (units.isascii() and units.isdigit()):
+        raise ValueError("invalid total")
+    amount = int(units)
+    if not 1 <= amount <= MAX_AMOUNT:
+        raise ValueError("invalid total")
+    return {"currency": currency, "amount": amount}
 
 
 def parse_total(raw):
@@ -61,15 +74,22 @@ def parse_total(raw):
     parts = raw.split()
     if len(parts) != 2:
         raise ValueError("invalid total")
-    currency, units = parts
-    if not (currency.isalpha() and len(currency) == 3):
-        raise ValueError("invalid total")
-    if not (units.isascii() and units.isdigit()):
-        raise ValueError("invalid total")
-    amount = int(units)
-    if not 0 <= amount <= MAX_AMOUNT:
-        raise ValueError("invalid total")
-    return {"currency": currency, "amount": amount}
+    return _total_row(*parts)
+
+
+def _method_row(origin, name, label):
+    origin = _norm_origin(origin)
+    if not isinstance(name, str):
+        raise ValueError("invalid method")
+    name = name.strip()
+    if not name.startswith("https://") or any(ch.isspace() for ch in name):
+        raise ValueError("invalid method")
+    if not isinstance(label, str):
+        raise ValueError("invalid method")
+    label = label.strip()
+    if not 1 <= len(label) <= 32:
+        raise ValueError("invalid method")
+    return {"origin": origin, "name": name, "label": label}
 
 
 def parse_method(raw):
@@ -79,12 +99,26 @@ def parse_method(raw):
     parts = raw.split("|")
     if len(parts) != 3:
         raise ValueError("invalid method")
-    origin = _norm_origin(parts[0])
-    name = parts[1].strip()
-    if not name.startswith("https://") or any(ch in name for ch in " \t"):
-        raise ValueError("invalid method")
-    label = parts[2].strip()
-    return {"origin": origin, "name": name, "label": label}
+    return _method_row(*parts)
+
+
+def _coerce_total(raw):
+    if isinstance(raw, str):
+        return parse_total(raw)
+    if isinstance(raw, dict):
+        amount = raw.get("amount")
+        if isinstance(amount, int) and not isinstance(amount, bool):
+            amount = str(amount)
+        return _total_row(raw.get("currency"), amount)
+    raise ValueError("invalid total")
+
+
+def _coerce_method(raw):
+    if isinstance(raw, str):
+        return parse_method(raw)
+    if isinstance(raw, dict):
+        return _method_row(raw.get("origin"), raw.get("name"), raw.get("label"))
+    raise ValueError("invalid method")
 
 
 def _is_stale(deadline, now):
@@ -117,11 +151,18 @@ def begin(state, total, methods, shipping, now):
     _check_state(state)
     if not isinstance(now, int) or isinstance(now, bool):
         raise ValueError("invalid time")
-    parsed_total = parse_total(total) if isinstance(total, str) else dict(total)
+    parsed_total = _coerce_total(total)
     if not isinstance(methods, (list, tuple)) or not methods:
         raise ValueError("invalid methods")
-    rows = [parse_method(item) if isinstance(item, str) else dict(item) for item in methods]
-    names = tuple(sorted(row["name"] for row in rows))
+    rows = [_coerce_method(item) for item in methods]
+    seen = set()
+    names = []
+    for row in rows:
+        if row["name"] in seen:
+            continue
+        seen.add(row["name"])
+        names.append(row["name"])
+    names.sort()
     if not isinstance(shipping, (list, tuple)):
         raise ValueError("invalid shipping")
     options = {}
@@ -154,7 +195,7 @@ def begin(state, total, methods, shipping, now):
         "currency": parsed_total["currency"],
         "base": parsed_total["amount"],
         "total": parsed_total["amount"],
-        "methods": names,
+        "methods": tuple(names),
         "shipping": options,
         "selected": "",
         "method": "",
@@ -175,6 +216,8 @@ def validate(state, request_id, now):
         return {"state": new, "codes": ["request-expired"]}
     if request["status"] == "validated":
         return {"state": _copy(state), "codes": ["already-validated"]}
+    if request["status"] != "created":
+        return {"state": _copy(state), "codes": ["invalid-state"]}
     new = _copy(state)
     new["requests"][request_id]["status"] = "validated"
     return {"state": new, "codes": []}
@@ -195,12 +238,11 @@ def select_shipping(state, request_id, option_id, now):
     if request["status"] != "validated":
         return {"state": _copy(state), "codes": ["invalid-state"]}
     if option_id not in request["shipping"]:
-        known = sorted(request["shipping"])
-        option_id = known[0] if known else ""
+        return {"state": _copy(state), "codes": ["unknown-option"]}
     new = _copy(state)
     new["requests"][request_id]["status"] = "shipping"
     new["requests"][request_id]["selected"] = option_id
-    new["requests"][request_id]["total"] = request["base"]
+    new["requests"][request_id]["total"] = request["base"] + request["shipping"][option_id]
     return {"state": new, "codes": []}
 
 
@@ -218,6 +260,8 @@ def authorize(state, request_id, method, now):
         pass
     elif request["status"] != "shipping":
         return {"state": _copy(state), "codes": ["shipping-required"]}
+    if method not in request["methods"]:
+        return {"state": _copy(state), "codes": ["unknown-method"]}
     new = _copy(state)
     new["requests"][request_id]["status"] = "authorized"
     new["requests"][request_id]["method"] = method
@@ -232,7 +276,11 @@ def complete(state, request_id, now):
         return {"state": _copy(state), "codes": ["unknown-request"]}
     if request["status"] == "completed":
         return {"state": _copy(state), "codes": ["already-completed"]}
-    if request["status"] not in ("authorized", "shipping"):
+    if request["status"] == "expired" or _is_stale(request["expires_at"], now):
+        new = _copy(state)
+        new["requests"][request_id]["status"] = "expired"
+        return {"state": new, "codes": ["request-expired"]}
+    if request["status"] != "authorized":
         return {"state": _copy(state), "codes": ["authorize-required"]}
     new = _copy(state)
     new["requests"][request_id]["status"] = "completed"
